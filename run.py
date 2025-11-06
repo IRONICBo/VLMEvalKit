@@ -195,6 +195,16 @@ You can launch the evaluation by setting either --data and --model or --config.
     parser.add_argument(
         '--use-vllm', action='store_true', help='use vllm to generate, the flag is only supported in Llama4 for now')
     parser.add_argument('--use-verifier', action='store_true', help='use verifier to evaluate')
+    
+    # WandB Configuration
+    parser.add_argument('--use-wandb', action='store_true', help='Enable Weights & Biases logging')
+    parser.add_argument('--wandb-project', type=str, default='vlmeval', help='WandB project name')
+    parser.add_argument('--wandb-entity', type=str, default=None, help='WandB entity name')
+    parser.add_argument('--wandb-name', type=str, default=None, help='WandB run name')
+    parser.add_argument('--wandb-tags', type=str, nargs='+', default=None, help='WandB tags')
+    parser.add_argument('--wandb-notes', type=str, default=None, help='WandB run notes')
+    parser.add_argument('--wandb-mode', type=str, default='online', choices=['online', 'offline', 'disabled'], 
+                        help='WandB mode')
 
     args = parser.parse_args()
     return args
@@ -211,6 +221,50 @@ def main():
         args.data = list(cfg['data'].keys())
     else:
         assert len(args.data), '--data should be a list of data files'
+
+    # Initialize WandB if enabled
+    wandb_run = None
+    if args.use_wandb and RANK == 0:  # Only initialize on rank 0 for distributed training
+        try:
+            from vlmeval.utils.wandb_config import setup_wandb, WandbConfig
+            
+            # Create WandB config
+            wandb_config = WandbConfig(
+                project=args.wandb_project,
+                entity=args.wandb_entity,
+                name=args.wandb_name,
+                tags=args.wandb_tags,
+                notes=args.wandb_notes,
+                mode=args.wandb_mode
+            )
+            
+            # Setup WandB
+            date, commit_id = timestr('day'), githash(digits=8)
+            eval_id = f"T{date}_G{commit_id}"
+            
+            wandb_run = setup_wandb(
+                model_name=args.model[0] if len(args.model) == 1 else "multi_model",
+                dataset_names=args.data,
+                work_dir=args.work_dir,
+                eval_id=eval_id,
+                wandb_config=wandb_config
+            )
+            
+            # Log run configuration
+            if wandb_run:
+                wandb_run.config.update({
+                    "args": vars(args),
+                    "world_size": WORLD_SIZE,
+                    "local_world_size": LOCAL_WORLD_SIZE,
+                    "use_config": use_config
+                })
+                
+        except ImportError:
+            logger.warning("WandB is not installed. Skipping WandB logging.")
+            args.use_wandb = False
+        except Exception as e:
+            logger.warning(f"Failed to initialize WandB: {e}. Continuing without WandB logging.")
+            args.use_wandb = False
 
     if RANK == 0:
         if not args.reuse:
@@ -264,7 +318,16 @@ def main():
             os.makedirs(pred_root, exist_ok=True)
 
         if use_config:
-            model = build_model_from_config(cfg['model'], model_name, args.use_vllm)
+                    model = build_model_from_config(cfg['model'], model_name, args.use_vllm)
+                    
+                    # Log model configuration to WandB
+                    if args.use_wandb and wandb_run is not None:
+                        try:
+                            from vlmeval.utils.wandb_config import log_model_config
+                            model_config = cfg['model'][model_name]
+                            log_model_config(wandb_run, model_config)
+                        except Exception as e:
+                            logger.warning(f"Failed to log model config to WandB: {e}")
 
         for _, dataset_name in enumerate(args.data):
             if WORLD_SIZE > 1:
@@ -298,6 +361,20 @@ def main():
                     if dataset is None:
                         logger.error(f'Dataset {dataset_name} is not valid, will be skipped. ')
                         continue
+                    
+                    # Log dataset information to WandB
+                    if args.use_wandb and wandb_run is not None:
+                        try:
+                            from vlmeval.utils.wandb_config import log_dataset_info
+                            dataset_info = {
+                                "name": dataset_name,
+                                "type": getattr(dataset, 'TYPE', 'unknown'),
+                                "modality": getattr(dataset, 'MODALITY', 'unknown'),
+                                "size": len(dataset) if hasattr(dataset, '__len__') else 'unknown'
+                            }
+                            log_dataset_info(wandb_run, dataset_name, dataset_info)
+                        except Exception as e:
+                            logger.warning(f"Failed to log dataset info to WandB: {e}")
 
                 # Handling Multi-Turn Dataset
                 result_file = osp.join(pred_root, result_file_base)
@@ -472,6 +549,25 @@ def main():
                             if len(eval_results) < len(eval_results.columns):
                                 eval_results = eval_results.T
                             logger.info('\n' + tabulate(eval_results))
+                        
+                        # Log evaluation results to WandB
+                        if args.use_wandb and wandb_run is not None:
+                            try:
+                                from vlmeval.utils.wandb_config import log_evaluation_results, log_output_files, find_output_files
+                                
+                                # Log evaluation results
+                                log_evaluation_results(wandb_run, model_name, dataset_name, eval_results)
+                                
+                                # Find and log output files
+                                date, commit_id = timestr('day'), githash(digits=8)
+                                eval_id = f"T{date}_G{commit_id}"
+                                output_files = find_output_files(args.work_dir, model_name, dataset_name, eval_id)
+                                
+                                if output_files:
+                                    log_output_files(wandb_run, model_name, dataset_name, output_files)
+                                    
+                            except Exception as e:
+                                logger.warning(f"Failed to log evaluation results to WandB: {e}")
 
                     # Restore the proxy
                     if eval_proxy is not None:
@@ -492,6 +588,14 @@ def main():
                 logger.exception(f'Model {model_name} x Dataset {dataset_name} combination failed: {e}, '
                                  'skipping this combination.')
                 continue
+
+    # Finish WandB run
+    if args.use_wandb and wandb_run is not None and RANK == 0:
+        try:
+            from vlmeval.utils.wandb_config import finish_wandb_run
+            finish_wandb_run(wandb_run)
+        except Exception as e:
+            logger.warning(f"Failed to finish WandB run: {e}")
 
     if WORLD_SIZE > 1:
         dist.destroy_process_group()

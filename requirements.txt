@@ -37,4 +37,5 @@ tqdm
 transformers
 typing_extensions
 validators
+wandb
 xlsxwriter
